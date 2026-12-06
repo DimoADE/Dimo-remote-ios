@@ -379,6 +379,7 @@ final class ServerStore {
                 let directOriginText = manualOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !directOriginText.isEmpty,
                    let directOrigin = try? HostOrigin.parse(directOriginText),
+                   invitation.candidateOrigins.isEmpty || invitation.matches(origin: directOrigin),
                    allowCloud || !ServerProfile.isCloudOrigin(directOrigin.value)
                 {
                     session = try await client.redeem(
@@ -469,11 +470,28 @@ final class ServerStore {
                 if case let .custom(customNode) = cloudPreference {
                     appendCandidate(customNode)
                 }
-                if !manualOrigin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    appendCandidate(manualOrigin)
+                let codeRendezvous = await PairingClient.resolvePairingCodeRendezvous(
+                    connectionCode: trimmedInput,
+                    knownOrigins: profiles.map(\.origin)
+                )
+                for origin in codeRendezvous {
+                    appendCandidate(origin)
+                }
+                let trimmedManualOrigin = manualOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedManualOrigin.isEmpty {
+                    appendCandidate(trimmedManualOrigin)
                 }
                 for host in discoveredHosts {
                     appendCandidate(host.origin)
+                }
+                if codeRendezvous.isEmpty && trimmedManualOrigin.isEmpty {
+                    let autoFound = await PairingClient.discoverLanHosts()
+                    if self.discoveredHosts.isEmpty {
+                        self.discoveredHosts = autoFound
+                    }
+                    for host in autoFound {
+                        appendCandidate(host.origin)
+                    }
                 }
                 if let activeOrigin = activeProfile?.origin {
                     appendCandidate(activeOrigin)
@@ -487,62 +505,23 @@ final class ServerStore {
                         }
                     }
                 }
-                let codeRendezvous = await PairingClient.resolvePairingCodeRendezvous(
-                    connectionCode: trimmedInput,
-                    knownOrigins: profiles.map(\.origin)
-                )
-                for origin in codeRendezvous {
-                    appendCandidate(origin)
-                }
-                let hasCloudCandidate = candidateUrls.contains { $0.contains("/t/") || $0.lowercased().hasPrefix("https://") }
-                if candidateUrls.isEmpty || !hasCloudCandidate {
-                    let autoFound = await PairingClient.discoverLanHosts()
-                    if self.discoveredHosts.isEmpty {
-                        self.discoveredHosts = autoFound
-                    }
-                    for host in autoFound {
-                        appendCandidate(host.origin)
-                    }
-                }
 
-                guard !candidateUrls.isEmpty else {
+                let parsedCandidates = candidateUrls.compactMap { try? HostOrigin.parse($0) }
+                guard !parsedCandidates.isEmpty else {
                     throw PairingError.missingInput("未发现在线电脑，请先确认电脑端在线")
                 }
 
-                var lastError: Error = PairingError.unreachable
-                var matchedSession: CompanionSession?
-                for url in candidateUrls {
-                    guard let parsedOrigin = try? HostOrigin.parse(url) else { continue }
-                    do {
-                        let s = try await client.redeem(
-                            origin: parsedOrigin,
-                            pairingToken: trimmedInput.uppercased(),
-                            deviceName: deviceName,
-                            replaceExistingMobile: replaceExistingMobile
-                        )
-                        matchedSession = s
-                        if let matchedHost = discoveredHosts.first(where: { $0.origin == parsedOrigin.value }) {
-                            resolvedHostId = matchedHost.hostId
-                            resolvedHostName = matchedHost.displayName
-                        }
-                        break
-                    } catch let err as PairingError {
-                        lastError = err
-                        switch err {
-                        case .codeAlreadyUsed, .codeExpired, .codeInvalid, .notCompanionInvitation, .mobileDeviceConflict:
-                            throw err
-                        default:
-                            continue
-                        }
-                    } catch {
-                        lastError = error
-                        continue
-                    }
+                let matchedSession = try await client.redeemCode(
+                    candidates: parsedCandidates,
+                    pairingToken: trimmedInput.uppercased(),
+                    deviceName: deviceName,
+                    replaceExistingMobile: replaceExistingMobile
+                )
+                if let matchedHost = discoveredHosts.first(where: { $0.origin == matchedSession.origin.value }) {
+                    resolvedHostId = matchedHost.hostId
+                    resolvedHostName = matchedHost.displayName
                 }
-                guard let finalSession = matchedSession else {
-                    throw lastError
-                }
-                session = finalSession
+                session = matchedSession
             }
         } catch let PairingError.mobileDeviceConflict(existingName) {
             let winningOrigin = PairingClient.consumeLastConflictOrigin() ?? manualOrigin

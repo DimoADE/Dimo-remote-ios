@@ -1366,6 +1366,11 @@ struct ConversationsView: View {
                     }
                 }
             },
+            commandClient: client,
+            workspaceID: effectiveNewThreadWorkspaceID,
+            projects: projects,
+            recentConversations: recentConversations,
+            catalogAgents: agents,
             send: {
                 startNewConversation(with: draft)
             },

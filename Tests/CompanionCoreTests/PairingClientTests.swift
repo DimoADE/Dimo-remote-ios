@@ -531,3 +531,50 @@ private final class MockE2eeRecoveryURLProtocol: URLProtocol {
         }
     }
 }
+
+@Test func invitationMatchesOnlyTargetHostOrigins() throws {
+    let raw = invitationText(
+        hostId: "host-second",
+        origins: ["http://192.168.1.20:17891", "https://dimo-ai.com/t/host-second"]
+    )
+    let invitation = try PairingInvitation.parse(raw)
+    #expect(try invitation.matches(origin: HostOrigin.parse("http://192.168.1.20:17891")))
+    #expect(try invitation.matches(origin: HostOrigin.parse("https://dimo-ai.com/t/host-second")))
+    #expect(try invitation.matches(origin: HostOrigin.parse("https://custom.relay.example/t/host-second")))
+    #expect(try !invitation.matches(origin: HostOrigin.parse("http://192.168.1.10:17891")))
+    #expect(try !invitation.matches(origin: HostOrigin.parse("https://dimo-ai.com/t/host-first")))
+}
+
+@Test func redeemCodeContinuesPastCodeInvalidOnFirstHostToPairSecondHost() async throws {
+    let firstHost = try HostOrigin.parse("http://192.168.1.10:17891")
+    let secondHost = try HostOrigin.parse("http://192.168.1.20:17891")
+    let invalidBody = "{\"details\":{\"reason\":\"invalid_pairing\"}}"
+    let transport = ScriptedTransport(
+        [invalidBody, credentialJSON, capabilitiesJSON],
+        statuses: [401, 201, 200]
+    )
+    let session = try await PairingClient(transport: transport).redeemCode(
+        candidates: [firstHost, secondHost],
+        pairingToken: "ABCD1234",
+        deviceName: "iPhone"
+    )
+    #expect(session.origin == secondHost)
+    #expect(session.credential.access_token == "device-token")
+    #expect(transport.requests.count == 3)
+    #expect(transport.requests[0].url == "http://192.168.1.10:17891/api/v1/auth/pairings/redeem")
+    #expect(transport.requests[1].url == "http://192.168.1.20:17891/api/v1/auth/pairings/redeem")
+}
+
+@Test func redeemCodeThrowsCodeInvalidWhenAllCandidatesReject() async throws {
+    let firstHost = try HostOrigin.parse("http://192.168.1.10:17891")
+    let secondHost = try HostOrigin.parse("http://192.168.1.20:17891")
+    let invalidBody = "{\"details\":{\"reason\":\"invalid_pairing\"}}"
+    let transport = ScriptedTransport([invalidBody, "{}"], statuses: [401, 502])
+    await #expect(throws: PairingError.codeInvalid) {
+        try await PairingClient(transport: transport).redeemCode(
+            candidates: [firstHost, secondHost],
+            pairingToken: "WRONG123",
+            deviceName: "iPhone"
+        )
+    }
+}

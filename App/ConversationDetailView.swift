@@ -282,6 +282,10 @@ struct ConversationDetailView: View {
             effort: effort,
             openFiles: { panel = .files },
             onRefreshCatalog: { Task { await model.refreshCatalog() } },
+            commandClient: model.client,
+            workspaceID: model.conversation.workspace_id,
+            conversationID: model.conversation.id,
+            catalogAgents: model.agents,
             send: {},
             sendText: { sentText in
                 userDetachedFromBottom = false
