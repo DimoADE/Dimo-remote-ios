@@ -480,10 +480,18 @@ struct ToolInput {
 
     private static func text(_ value: Any?) -> String? {
         switch value {
-        case let value as String: return value
-        case let value as NSNumber: return value.stringValue
-        case let value?: return (try? JSONSerialization.data(withJSONObject: value)).flatMap { String(data: $0, encoding: .utf8) }
-        default: return nil
+        case nil, is NSNull:
+            return nil
+        case let value as String:
+            return value
+        case let value as Bool:
+            return value ? "true" : "false"
+        case let value as NSNumber:
+            return value.stringValue
+        case let value? where JSONSerialization.isValidJSONObject(value):
+            return (try? JSONSerialization.data(withJSONObject: value)).flatMap { String(data: $0, encoding: .utf8) }
+        case let value?:
+            return String(describing: value)
         }
     }
 

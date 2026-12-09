@@ -1,4 +1,5 @@
 import AVFoundation
+import CompanionCore
 import Observation
 import PhotosUI
 import Speech
@@ -72,6 +73,12 @@ struct PromptBar: View {
     var placeholder: String = "发消息或提问…"
     var openFiles: (() -> Void)? = nil
     var onRefreshCatalog: (() -> Void)? = nil
+    var commandClient: HostClient? = nil
+    var workspaceID: String? = nil
+    var conversationID: String? = nil
+    var projects: [ProjectSummary] = []
+    var recentConversations: [ConversationListItem] = []
+    var catalogAgents: [CatalogAgent] = []
     let send: () -> Void
     var sendText: ((String) -> Void)? = nil
     let stop: () -> Void
@@ -91,6 +98,35 @@ struct PromptBar: View {
     @State private var showCameraSheet = false
     @State private var showThreadSettingsSheet = false
     @State private var speech = SpeechDictationController()
+    @State private var atTab: ComposerAtTab = .files
+    @State private var dismissedTriggerText: String? = nil
+    @State private var slashCommands: [ComposerSlashCommand] = []
+    @State private var loadedSlashKey: String? = nil
+    @State private var loadingSlash = false
+    @State private var workspaceEntries: [WorkspaceEntry] = []
+    @State private var loadedWorkspaceKey: String? = nil
+    @State private var loadingWorkspace = false
+    @State private var fetchedProjects: [ProjectSummary] = []
+    @State private var fetchedConversations: [ConversationListItem] = []
+    @State private var fetchedAgents: [CatalogAgent] = []
+    @State private var loadedContextLists = false
+
+    private var activeTrigger: ComposerTriggerQuery? {
+        guard dismissedTriggerText != localText else { return nil }
+        return ComposerTriggerParser.activeQuery(in: localText)
+    }
+
+    private var effectiveProjects: [ProjectSummary] {
+        projects.isEmpty ? fetchedProjects : projects
+    }
+
+    private var effectiveConversations: [ConversationListItem] {
+        recentConversations.isEmpty ? fetchedConversations : recentConversations
+    }
+
+    private var effectiveAgents: [CatalogAgent] {
+        catalogAgents.isEmpty ? fetchedAgents : catalogAgents
+    }
 
     private let spark = Color(red: 0.70, green: 0.62, blue: 1.0)
 
@@ -113,7 +149,23 @@ struct PromptBar: View {
                     .transition(.opacity)
             }
 
+            if let trigger = activeTrigger {
+                triggerSuggestionPanel(for: trigger)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
             capsuleSurface
+        }
+        .onChange(of: localText) { _, newValue in
+            if dismissedTriggerText != newValue {
+                dismissedTriggerText = nil
+            }
+            if let trigger = ComposerTriggerParser.activeQuery(in: newValue) {
+                if trigger.kind == .at, (workspaceID?.isEmpty ?? true), atTab == .files {
+                    atTab = .conversations
+                }
+                Task { await ensureTriggerDataLoaded(for: trigger.kind) }
+            }
         }
         .photosPicker(
             isPresented: $showPhotoPicker,
@@ -313,6 +365,32 @@ struct PromptBar: View {
             Divider()
 
             Button {
+                insertQuickTrigger("/")
+            } label: {
+                Label("斜杠命令 /", systemImage: "terminal")
+            }
+
+            Button {
+                insertQuickTrigger("@")
+            } label: {
+                Label("引用文件或会话 @", systemImage: "at")
+            }
+
+            Button {
+                insertQuickTrigger("$")
+            } label: {
+                Label("技能 / 工作流 $", systemImage: "sparkles")
+            }
+
+            Button {
+                insertQuickTrigger("&")
+            } label: {
+                Label("委派助手 &", systemImage: "person.2")
+            }
+
+            Divider()
+
+            Button {
                 focused = false
                 showThreadSettingsSheet = true
             } label: {
@@ -373,6 +451,281 @@ struct PromptBar: View {
         }
         .buttonStyle(PressStyle(scale: 0.92))
         .accessibilityLabel(speech.isRecording ? "停止语音输入" : "语音输入")
+    }
+
+    // MARK: - Slash (/), Reference (@), and Agent (&) Suggestion Panel
+
+    private func insertQuickTrigger(_ symbol: String) {
+        dismissedTriggerText = nil
+        if localText.isEmpty || localText.last?.isWhitespace == true {
+            localText += symbol
+        } else {
+            localText += " " + symbol
+        }
+        focused = true
+    }
+
+    private func suggestions(for trigger: ComposerTriggerQuery) -> [ComposerSuggestionItem] {
+        switch trigger.kind {
+        case .slash:
+            return ComposerTriggerParser.filterSlashCommands(slashCommands, query: trigger.query)
+        case .at:
+            switch atTab {
+            case .files:
+                return ComposerTriggerParser.filterFiles(workspaceEntries, query: trigger.query)
+            case .projects:
+                return ComposerTriggerParser.filterProjects(effectiveProjects, query: trigger.query)
+            case .conversations:
+                return ComposerTriggerParser.filterConversations(
+                    effectiveConversations,
+                    query: trigger.query,
+                    excludingID: conversationID
+                )
+            }
+        case .dollar:
+            return ComposerTriggerParser.filterDollarCommands(
+                installedSkills: slashCommands,
+                query: trigger.query
+            )
+        case .agent:
+            return ComposerTriggerParser.filterAgents(effectiveAgents, query: trigger.query)
+        }
+    }
+
+    private func countForAtTab(_ tab: ComposerAtTab, query: String) -> Int {
+        switch tab {
+        case .files:
+            return ComposerTriggerParser.filterFiles(workspaceEntries, query: query, limit: 50).count
+        case .projects:
+            return ComposerTriggerParser.filterProjects(effectiveProjects, query: query, limit: 50).count
+        case .conversations:
+            return ComposerTriggerParser.filterConversations(
+                effectiveConversations,
+                query: query,
+                excludingID: conversationID,
+                limit: 50
+            ).count
+        }
+    }
+
+    @ViewBuilder
+    private func triggerSuggestionPanel(for trigger: ComposerTriggerQuery) -> some View {
+        let items = suggestions(for: trigger)
+        let isLoading = (trigger.kind == .slash && loadingSlash && slashCommands.isEmpty)
+            || (trigger.kind == .at && atTab == .files && loadingWorkspace && workspaceEntries.isEmpty)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                if trigger.kind == .at {
+                    HStack(spacing: 4) {
+                        ForEach(ComposerAtTab.allCases) { tab in
+                            let selected = atTab == tab
+                            let count = countForAtTab(tab, query: trigger.query)
+                            Button {
+                                atTab = tab
+                                Task { await ensureTriggerDataLoaded(for: .at) }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(tab.title)
+                                    if count > 0 {
+                                        Text("\(count)")
+                                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(selected ? .primary : .secondary)
+                                    }
+                                }
+                                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(selected ? Color.primary.opacity(0.12) : Color.clear)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(selected ? .primary : .secondary)
+                        }
+                    }
+                } else {
+                    Text(
+                        trigger.kind == .slash
+                            ? "斜杠命令 /"
+                            : (trigger.kind == .dollar ? "技能 / 工作流 $" : "委派助手 &")
+                    )
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    dismissedTriggerText = localText
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+
+            Divider().opacity(0.5)
+
+            if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("加载中…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 14)
+            } else if items.isEmpty {
+                Text(emptyTriggerHint(for: trigger))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 14)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(items) { item in
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                localText = ComposerTriggerParser.apply(item, to: localText, query: trigger)
+                                dismissedTriggerText = nil
+                                focused = true
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: item.iconName)
+                                        .font(.system(size: 13.5))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 20)
+
+                                    VStack(alignment: .leading, spacing: 1.5) {
+                                        Text(item.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if !item.subtitle.isEmpty {
+                                            Text(item.subtitle)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    if let badge = item.badge {
+                                        Text(badge)
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                Capsule(style: .continuous)
+                                                    .fill(Color.primary.opacity(0.07))
+                                            )
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 210)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(0.12), radius: 12, y: 4)
+        )
+        .padding(.horizontal, 14)
+    }
+
+    private func emptyTriggerHint(for trigger: ComposerTriggerQuery) -> String {
+        switch trigger.kind {
+        case .slash:
+            return trigger.query.isEmpty ? "当前 Agent 暂无可用斜杠命令" : "未找到匹配的命令"
+        case .at:
+            switch atTab {
+            case .files:
+                return (workspaceID?.isEmpty ?? true) ? "当前会话未绑定工作区" : "未找到匹配的文件"
+            case .projects:
+                return "暂无可引用的项目"
+            case .conversations:
+                return "暂无可引用的历史会话"
+            }
+        case .dollar:
+            return "未找到匹配的技能或工作流"
+        case .agent:
+            return "暂无可委派的助手"
+        }
+    }
+
+    @MainActor
+    private func ensureTriggerDataLoaded(for kind: ComposerTriggerKind) async {
+        guard let client = commandClient else { return }
+        switch kind {
+        case .slash, .dollar:
+            let effectiveAgent = (agentID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !effectiveAgent.isEmpty else { return }
+            let key = "\(effectiveAgent)|\(workspaceID ?? "")|\(conversationID ?? "")"
+            guard loadedSlashKey != key, !loadingSlash else { return }
+            loadingSlash = true
+            defer { loadingSlash = false }
+            if let fetched = try? await client.slashCommands(
+                agentID: effectiveAgent,
+                workspaceID: workspaceID,
+                conversationID: conversationID
+            ) {
+                slashCommands = fetched
+                loadedSlashKey = key
+            }
+        case .at:
+            if let ws = workspaceID, !ws.isEmpty, loadedWorkspaceKey != ws, !loadingWorkspace {
+                loadingWorkspace = true
+                if let entries = try? await client.workspaceEntries(workspaceID: ws) {
+                    workspaceEntries = entries
+                    loadedWorkspaceKey = ws
+                }
+                loadingWorkspace = false
+            }
+            if !loadedContextLists {
+                loadedContextLists = true
+                if projects.isEmpty, let projs = try? await client.projects() {
+                    fetchedProjects = projs
+                }
+                if recentConversations.isEmpty,
+                   let convs: [ConversationListItem] = try? await client.call(
+                       "conversation_list_recent",
+                       args: ["limit": 50],
+                       as: [ConversationListItem].self
+                   )
+                {
+                    fetchedConversations = convs
+                }
+            }
+        case .agent:
+            if catalogAgents.isEmpty && fetchedAgents.isEmpty {
+                if let fetched = try? await client.agentCatalog() {
+                    fetchedAgents = fetched
+                }
+            }
+        }
     }
 
     private func performSend() {

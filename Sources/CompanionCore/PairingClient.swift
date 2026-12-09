@@ -411,6 +411,50 @@ public struct PairingClient: Sendable {
         throw unreachable
     }
 
+    /// Redeems a bare 8-digit connection code across multiple distinct candidate hosts.
+    /// Unlike `redeem(invitation:)` (where every origin belongs to one host), a `401 / codeInvalid`
+    /// from an already-paired desktop simply means the code belongs to a different desktop, so we
+    /// keep trying remaining candidates instead of aborting on the first host.
+    public func redeemCode(
+        candidates: [HostOrigin],
+        pairingToken: String,
+        deviceName: String = "iOS Companion",
+        replaceExistingMobile: Bool = false
+    ) async throws -> CompanionSession {
+        guard !candidates.isEmpty else {
+            throw PairingError.missingInput("未发现在线电脑，请先确认电脑端在线")
+        }
+        var lastError: Error = PairingError.unreachable
+        var sawCodeInvalid = false
+        for origin in candidates {
+            do {
+                return try await redeem(
+                    origin: origin,
+                    pairingToken: pairingToken,
+                    deviceName: deviceName,
+                    replaceExistingMobile: replaceExistingMobile
+                )
+            } catch let error as PairingError {
+                switch error {
+                case .codeAlreadyUsed, .codeExpired, .notCompanionInvitation,
+                    .incompatibleProtocol, .mobileDeviceConflict:
+                    throw error
+                case .codeInvalid:
+                    sawCodeInvalid = true
+                    lastError = error
+                    continue
+                default:
+                    lastError = error
+                    continue
+                }
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        throw sawCodeInvalid ? PairingError.codeInvalid : lastError
+    }
+
     /// `accountToken` asks the Host to verify that this phone and the desktop share one VibeX account.
     public func requestConnect(
         origin: HostOrigin,

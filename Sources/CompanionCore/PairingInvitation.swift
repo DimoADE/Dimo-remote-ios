@@ -65,6 +65,22 @@ public struct PairingInvitation: Decodable, Equatable, Sendable {
         }
     }
 
+    /// Returns true when `origin` belongs to this invitation's target host (either listed in its
+    /// `reachability` or targeting its `/t/<host_id>` relay path). Prevents a stale `initialOrigin`
+    /// from another paired desktop from hijacking QR-code pairing for a new desktop.
+    public func matches(origin: HostOrigin) -> Bool {
+        if candidateOrigins.contains(origin) {
+            return true
+        }
+        let cleanHostId = host_id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanHostId.isEmpty, !cleanHostId.hasPrefix("host:") {
+            if origin.value.hasSuffix("/t/\(cleanHostId)") {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func isLoopback(_ origin: String) -> Bool {
         guard let host = URLComponents(string: origin)?.host?.lowercased() else { return true }
         return host == "localhost" || host == "127.0.0.1" || host == "::1"

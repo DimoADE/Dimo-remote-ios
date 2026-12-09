@@ -625,7 +625,7 @@ struct PairedComputersSettingsView: View {
             await servers.refreshActiveTelemetry()
         }
         .sheet(isPresented: $showingPairSheet) {
-            PairView(startWithScanner: true, initialOrigin: servers.activeProfile?.origin)
+            PairView(startWithScanner: true)
         }
     }
 

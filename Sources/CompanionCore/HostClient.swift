@@ -108,6 +108,85 @@ public struct HostClient: Sendable {
         )
     }
 
+    /// Flat list of workspace file/directory entries for `@` composer mentions.
+    public func workspaceEntries(workspaceID: String) async throws -> [WorkspaceEntry] {
+        let raw: JSONValue = try await call(
+            "conversation_workspace_entries",
+            args: ["workspaceId": workspaceID],
+            as: JSONValue.self
+        )
+        let items: [JSONValue]
+        if case .array(let arr) = raw {
+            items = arr
+        } else if case .array(let arr) = raw["entries"] {
+            items = arr
+        } else {
+            items = []
+        }
+        return items.compactMap { item -> WorkspaceEntry? in
+            guard let name = item["name"]?.stringValue, !name.isEmpty else { return nil }
+            let path = item["path"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } ?? name
+            let isDir = item["directory"]?.boolValue
+                ?? item["isDirectory"]?.boolValue
+                ?? item["is_directory"]?.boolValue
+                ?? (item["kind"]?.stringValue == "directory")
+            return WorkspaceEntry(name: name, path: path, directory: isDir)
+        }
+    }
+
+    /// Lists `/` slash commands (Agent native + Skill/Plugin commands) for the given agent and workspace.
+    public func slashCommands(
+        agentID: String,
+        workspaceID: String? = nil,
+        conversationID: String? = nil
+    ) async throws -> [ComposerSlashCommand] {
+        var args: [String: Any] = ["agentId": agentID]
+        if let workspaceID, !workspaceID.isEmpty {
+            args["workspaceId"] = workspaceID
+        }
+        if let conversationID, !conversationID.isEmpty {
+            args["conversationId"] = conversationID
+        }
+        let raw: JSONValue = try await call("conversation_slash_commands", args: args, as: JSONValue.self)
+        let items: [JSONValue]
+        if case .array(let arr) = raw {
+            items = arr
+        } else if case .array(let arr) = raw["commands"] {
+            items = arr
+        } else {
+            items = []
+        }
+        var seen = Set<String>()
+        var result: [ComposerSlashCommand] = []
+        for item in items {
+            guard let rawName = item["name"]?.stringValue else { continue }
+            let name = rawName.hasPrefix("/") ? String(rawName.dropFirst()) : rawName
+            guard !name.isEmpty else { continue }
+            let sourceKind = item["sourceKind"]?.stringValue
+                ?? item["source_kind"]?.stringValue
+                ?? "skill"
+            let sourceID = item["sourceId"]?.stringValue
+                ?? item["source_id"]?.stringValue
+                ?? name
+            let value = item["value"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+                ?? (sourceKind == "skill" ? "/skill:\(sourceID):\(name)" : "/\(name)")
+            let description = item["description"]?.stringValue ?? ""
+            let key = "\(sourceKind):\(sourceID):\(name)"
+            if seen.insert(key).inserted {
+                result.append(
+                    ComposerSlashCommand(
+                        id: key,
+                        name: name,
+                        value: value,
+                        description: description,
+                        sourceKind: sourceKind
+                    )
+                )
+            }
+        }
+        return result
+    }
+
     public func workspaceFile(workspaceID: String, path: String) async throws -> WorkspaceFile {
         try await call(
             "conversation_workspace_file",
