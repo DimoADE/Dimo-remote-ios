@@ -10,6 +10,9 @@ struct ConversationDetailView: View {
     @State private var diffChange: FileChangeItem?
     @State private var showHandoff = false
     @State private var showSideChat = false
+    @State private var showRemoteScreenMini = false
+    @State private var showRemoteScreenFull = false
+    @State private var remoteScreenController: RemoteScreenController
     @State private var sideChat: SideChatController
     @Environment(ServerStore.self) private var servers
     @AppStorage("vibex.customRelayModels") private var customRelayModelsJSON: String = "[]"
@@ -47,6 +50,7 @@ struct ConversationDetailView: View {
         onTurnFinishedWhileViewing: (() -> Void)? = nil
     ) {
         _sideChat = State(initialValue: SideChatController(client: client, conversationID: conversation.id))
+        _remoteScreenController = State(initialValue: RemoteScreenController(client: client))
         _model = State(
             initialValue: ConversationModel(
                 client: client,
@@ -62,6 +66,22 @@ struct ConversationDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             levelTwoHeaderBar
+
+            if showRemoteScreenMini && !showRemoteScreenFull {
+                RemoteScreenMiniPreviewCard(
+                    controller: remoteScreenController,
+                    onExpand: {
+                        showRemoteScreenFull = true
+                    },
+                    onClose: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showRemoteScreenMini = false
+                        }
+                        remoteScreenController.stop()
+                    }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
 
             messages
                 .overlay {
@@ -132,6 +152,9 @@ struct ConversationDetailView: View {
         .sheet(isPresented: $showSideChat) {
             SideChatSheet(controller: sideChat, items: model.items)
         }
+        .fullScreenCover(isPresented: $showRemoteScreenFull) {
+            RemoteScreenView(controller: remoteScreenController)
+        }
         .sheet(item: $diffChange) { change in
             if let hunks = change.hunks {
                 NavigationStack {
@@ -147,6 +170,9 @@ struct ConversationDetailView: View {
         }
         .onDisappear {
             dismissKeyboard()
+            if !showRemoteScreenFull {
+                remoteScreenController.stop()
+            }
             model.stopActivity()
         }
         .navigationDestination(item: $created) { ConversationDetailView(client: model.client, conversation: $0) }
@@ -228,7 +254,31 @@ struct ConversationDetailView: View {
 
             Spacer(minLength: 6)
 
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showRemoteScreenMini.toggle()
+                }
+                if !showRemoteScreenMini {
+                    remoteScreenController.stop()
+                }
+            } label: {
+                Image(systemName: "display")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(showRemoteScreenMini ? Color.accentColor : Color.primary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("远程屏幕")
+
             Menu {
+                Button(showRemoteScreenMini ? "关闭远程小窗" : "远程屏幕", systemImage: "display") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showRemoteScreenMini.toggle()
+                    }
+                    if !showRemoteScreenMini {
+                        remoteScreenController.stop()
+                    }
+                }
                 Button("切换引擎…", systemImage: "arrow.left.arrow.right") { showHandoff = true }
                     .disabled(!connectionWritable || model.isThinkingOrRunning)
                 Button("旁路对话", systemImage: "bubble.left.and.bubble.right") { showSideChat = true }

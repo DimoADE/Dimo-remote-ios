@@ -807,6 +807,80 @@ public struct HostClient: Sendable {
         return caps
     }
 
+    public func remoteScreenSources() async throws -> RemoteScreenSourcesResponse {
+        let exchange = try await transport.execute(
+            method: "GET",
+            url: origin.resolve("/api/v1/remote-screen/sources"),
+            headers: headers(contentType: false),
+            body: nil
+        )
+        let data = try Self.successBody(exchange)
+        guard let decoded = try? JSONDecoder().decode(RemoteScreenSourcesResponse.self, from: data) else {
+            throw HostError.malformedResponse
+        }
+        return decoded
+    }
+
+    public func requestRemoteScreenPermissions(
+        permission: String = "all"
+    ) async throws -> (screenRecordingGranted: Bool, accessibilityGranted: Bool) {
+        struct Body: Decodable {
+            let screenRecordingGranted: Bool
+            let accessibilityGranted: Bool
+        }
+        let payload = try JSONSerialization.data(withJSONObject: ["permission": permission])
+        let exchange = try await transport.execute(
+            method: "POST",
+            url: origin.resolve("/api/v1/remote-screen/request-permissions"),
+            headers: headers(contentType: true),
+            body: payload
+        )
+        let data = try Self.successBody(exchange)
+        guard let decoded = try? JSONDecoder().decode(Body.self, from: data) else {
+            throw HostError.malformedResponse
+        }
+        return (decoded.screenRecordingGranted, decoded.accessibilityGranted)
+    }
+
+    public var isCloudRelay: Bool {
+        let raw = origin.resolve("").lowercased()
+        return raw.contains("/t/") || raw.hasPrefix("https://")
+    }
+
+    public func remoteScreenWebSocketRequest(
+        sourceKind: String = "display",
+        sourceID: String? = nil,
+        maxWidth: Int = 1280,
+        fps: Int = 30,
+        bitrate: Int = 2_500_000
+    ) -> URLRequest? {
+        let httpURL = origin.resolve("/api/v1/remote-screen/ws")
+        let wsString: String
+        if httpURL.hasPrefix("https://") {
+            wsString = "wss://" + httpURL.dropFirst("https://".count)
+        } else if httpURL.hasPrefix("http://") {
+            wsString = "ws://" + httpURL.dropFirst("http://".count)
+        } else {
+            return nil
+        }
+        guard var comps = URLComponents(string: wsString) else { return nil }
+        var items = [
+            URLQueryItem(name: "sourceKind", value: sourceKind),
+            URLQueryItem(name: "maxWidth", value: String(maxWidth)),
+            URLQueryItem(name: "fps", value: String(fps)),
+            URLQueryItem(name: "bitrate", value: String(bitrate)),
+        ]
+        if let sourceID, !sourceID.isEmpty {
+            items.append(URLQueryItem(name: "sourceId", value: sourceID))
+        }
+        comps.queryItems = items
+        guard let url = comps.url else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "authorization")
+        request.setValue(PairingClient.clientProtocolVersion, forHTTPHeaderField: PairingClient.protocolHeader)
+        return request
+    }
+
     private func headers(contentType: Bool) -> [String: String] {
         var result = [
             "authorization": "Bearer \(accessToken)",
