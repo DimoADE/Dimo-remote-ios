@@ -48,6 +48,7 @@ struct ConversationsView: View {
     @State private var renamingSession: KanbanSessionSummary?
     @State private var renameDraft = ""
     @State private var deletingSession: KanbanSessionSummary?
+    @State private var showRemoteScreen = false
 
     // Level-2 New Thread configuration state
     @State private var newThreadProjectID: String?
@@ -234,6 +235,18 @@ struct ConversationsView: View {
                         Text("会话")
                             .font(.headline.weight(.semibold))
                     }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showRemoteScreen = true
+                        } label: {
+                            Image(systemName: "display")
+                                .font(.system(size: 16, weight: .medium))
+                        }
+                        .accessibilityLabel("远程屏幕")
+                    }
+                }
+                .fullScreenCover(isPresented: $showRemoteScreen) {
+                    RemoteScreenView(client: client)
                 }
                 .navigationDestination(for: ConversationsRoute.self) { route in
                     switch route {
